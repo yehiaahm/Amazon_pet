@@ -1,18 +1,37 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { api } from '../../core/api/endpoints';
 import DataTable from '../../components/ui/DataTable';
 import Button from '../../components/ui/Button';
 import Select from '../../components/ui/Select';
-import Input from '../../components/ui/Input';
 import { formatMoney } from '../../core/utils/money';
+import { useProducts, useVariants } from '../../core/hooks/useERPData';
+import { buildLedgerRows, findStockMismatch } from '../../core/utils/inventoryLedger';
+import ProductPicker, { type ProductOption } from './ProductPicker';
 
 type FifoPanel = 'VALUATION' | 'LEDGER' | 'STRATEGY';
 
 const FifoInventoryAdmin: React.FC = () => {
   const qc = useQueryClient();
   const [panel, setPanel] = useState<FifoPanel>('VALUATION');
-  const [variantId, setVariantId] = useState('');
+  const [product, setProduct] = useState<ProductOption | null>(null);
+  const variantId = product?.variantId ?? '';
+
+  const { data: products } = useProducts();
+  const { data: variants } = useVariants();
+  const productOptions = useMemo<ProductOption[]>(() => {
+    const byId = new Map((products || []).map((p) => [p.id, p]));
+    return (variants || []).map((v) => {
+      const p = byId.get(v.productId);
+      return {
+        variantId: v.id,
+        name: p?.name || v.name,
+        sku: p?.sku || '',
+        barcode: v.barcode || '',
+        stock: v.stockQuantity,
+      };
+    });
+  }, [products, variants]);
 
   const { data: valuation, isLoading: loadingValuation } = useQuery({
     queryKey: ['fifoValuation'],
@@ -26,11 +45,13 @@ const FifoInventoryAdmin: React.FC = () => {
     enabled: panel === 'STRATEGY',
   });
 
-  const { data: ledger } = useQuery({
+  const { data: ledger, isLoading: loadingLedger, error: ledgerError } = useQuery({
     queryKey: ['fifoLedger', variantId],
     queryFn: () => api.getFifoLedger(variantId),
-    enabled: panel === 'LEDGER' && !!variantId.trim(),
+    enabled: panel === 'LEDGER' && !!variantId,
   });
+  const ledgerRows = useMemo(() => buildLedgerRows(ledger || []), [ledger]);
+  const recordedStock = useMemo(() => findStockMismatch(ledger || [], ledgerRows), [ledger, ledgerRows]);
 
   const strategyMutation = useMutation({
     mutationFn: (s: 'FIFO' | 'FEFO') => api.setFifoDeductionStrategy(s),
@@ -107,28 +128,58 @@ const FifoInventoryAdmin: React.FC = () => {
       )}
 
       {panel === 'LEDGER' && (
-        <div>
-          <div style={{ maxWidth: 360, marginBottom: '12px' }}>
-            <Input
-              label="معرّف Variant"
-              value={variantId}
-              onChange={(e) => setVariantId(e.target.value)}
-              placeholder="v-..."
-            />
-          </div>
-          {variantId.trim() && (
-            <DataTable
-              data={ledger || []}
-              rowKey="id"
-              columns={[
-                { header: 'النوع', accessor: 'transactionType' as const, key: 'type' },
-                { header: 'التغير', accessor: 'quantityChange' as const, key: 'qty' },
-                { header: 'التكلفة', accessor: (r: any) => formatMoney(Number(r.totalCost)), key: 'cost' },
-                { header: 'المرجع', accessor: 'referenceType' as const, key: 'ref' },
-                { header: 'التاريخ', accessor: 'createdAt' as const, key: 'at' },
-              ]}
-              searchField="referenceType"
-            />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          <ProductPicker options={productOptions} value={product} onChange={setProduct} />
+
+          {!product && (
+            <p style={{ color: 'var(--color-text-secondary)' }}>اختر منتج عشان تظهر كل حركاته ورصيده قبل وبعد كل حركة.</p>
+          )}
+          {product && loadingLedger && <p>جاري التحميل...</p>}
+          {product && ledgerError && (
+            <p style={{ color: 'var(--color-danger)' }}>
+              تعذر تحميل الحركات: {ledgerError instanceof Error ? ledgerError.message : 'خطأ غير معروف'}
+            </p>
+          )}
+          {product && ledger && ledgerRows.length === 0 && <p>لا توجد حركات مسجلة لهذا المنتج.</p>}
+          {product && ledgerRows.length > 0 && (
+            <>
+              <p>
+                الرصيد بعد آخر حركة: <strong>{ledgerRows[0].balanceAfter}</strong>
+              </p>
+              {recordedStock !== null && (
+                <p dir="rtl" style={{ color: 'var(--color-danger)' }}>
+                  تنبيه: الكمية المسجلة في أرصدة المخزون ({recordedStock}) مختلفة عن مجموع الحركات (
+                  {ledgerRows[0].balanceAfter})، فالرصيد قبل وبعد ممكن ما يكونش دقيق. راجع المنتج ده.
+                </p>
+              )}
+              <DataTable
+                key={variantId}
+                data={ledgerRows}
+                rowKey="id"
+                columns={[
+                  { header: 'التاريخ (القاهرة)', accessor: 'dateLabel' as const, key: 'dateLabel' },
+                  { header: 'الحركة', accessor: 'typeLabel' as const, key: 'typeLabel' },
+                  { header: 'الرصيد قبل', accessor: 'balanceBefore' as const, key: 'balanceBefore' },
+                  {
+                    header: 'التغير',
+                    accessor: (r) => (
+                      <strong
+                        dir="ltr"
+                        style={{ color: r.quantityChange < 0 ? 'var(--color-danger)' : 'var(--color-success)' }}
+                      >
+                        {r.quantityChange > 0 ? `+${r.quantityChange}` : String(r.quantityChange)}
+                      </strong>
+                    ),
+                    key: 'quantityChange',
+                  },
+                  { header: 'الرصيد بعد', accessor: 'balanceAfter' as const, key: 'balanceAfter' },
+                  { header: 'المرجع', accessor: 'reference' as const, key: 'reference' },
+                  { header: 'التكلفة', accessor: (r) => formatMoney(r.totalCost), key: 'totalCost' },
+                ]}
+                searchField="searchText"
+                searchPlaceholder="ابحث برقم الفاتورة أو المورد أو النوع..."
+              />
+            </>
           )}
         </div>
       )}
